@@ -2,7 +2,7 @@ import { existsSync } from "node:fs";
 import { config } from "dotenv";
 import express, { ErrorRequestHandler } from "express";
 import { resolve } from "node:path";
-import { Pool } from "pg";
+import { Prisma, PrismaClient } from "@prisma/client";
 import { z } from "zod";
 
 const envPath = [
@@ -23,7 +23,9 @@ if (!databaseUrl) {
   throw new Error("DATABASE_URL is missing. Set it in the project root .env file.");
 }
 
-const pool = new Pool({ connectionString: databaseUrl });
+const prisma = new PrismaClient({
+  datasources: { db: { url: databaseUrl } },
+});
 const frontendDist = resolve(__dirname, "..", "..", "frontend", "dist");
 
 const newUserSchema = z.object({
@@ -35,10 +37,8 @@ app.use(express.json());
 
 app.get("/api/users", async (_request, response, next) => {
   try {
-    const result = await pool.query(
-      "SELECT id, name, email, created_at FROM users ORDER BY id DESC",
-    );
-    response.json(result.rows);
+    const users = await prisma.user.findMany({ orderBy: { id: "desc" } });
+    response.json(users.map(toUserResponse));
   } catch (error) {
     next(error);
   }
@@ -54,19 +54,33 @@ app.post("/api/users", async (request, response, next) => {
   }
 
   try {
-    const result = await pool.query(
-      "INSERT INTO users (name, email) VALUES ($1, $2) RETURNING id, name, email, created_at",
-      [parsed.data.name, parsed.data.email],
-    );
-    response.status(201).json(result.rows[0]);
+    const user = await prisma.user.create({ data: parsed.data });
+    response.status(201).json(toUserResponse(user));
   } catch (error) {
-    if (typeof error === "object" && error !== null && "code" in error && error.code === "23505") {
+    if (
+      error instanceof Prisma.PrismaClientKnownRequestError &&
+      error.code === "P2002"
+    ) {
       response.status(409).json({ error: "A user with this email already exists" });
       return;
     }
     next(error);
   }
 });
+
+function toUserResponse(user: {
+  id: bigint;
+  name: string;
+  email: string;
+  createdAt: Date;
+}) {
+  return {
+    id: user.id.toString(),
+    name: user.name,
+    email: user.email,
+    created_at: user.createdAt,
+  };
+}
 
 if (existsSync(frontendDist)) {
   app.use(express.static(frontendDist));
@@ -95,12 +109,10 @@ const handleError: ErrorRequestHandler = (error, _request, response, _next) => {
       ? error.code
       : "";
   const databaseErrors: Record<string, string> = {
-    "28P01":
-      "PostgreSQL rejected the password for this database user. Verify that DATABASE_URL matches your PostgreSQL 19 credentials and URL-encode special password characters.",
-    "3D000": "The PostgreSQL database was not found. Check DATABASE_URL in .env.",
-    "42P01": "The users table is missing. Apply db/schema.sql.",
-    ECONNREFUSED:
-      "Could not connect to PostgreSQL. Check that the server is running and DATABASE_URL is correct.",
+    P1000: "PostgreSQL rejected the database credentials. Check DATABASE_URL.",
+    P1001: "Could not connect to PostgreSQL. Check that the server is running and DATABASE_URL is correct.",
+    P1003: "The PostgreSQL database was not found. Check DATABASE_URL.",
+    P2021: "The users table is missing. Apply db/schema.sql.",
   };
   const databaseError = databaseErrors[code];
   if (databaseError) {
@@ -119,7 +131,7 @@ const server = app.listen(port, "0.0.0.0", () => {
 
 const shutdown = async () => {
   server.close(async () => {
-    await pool.end();
+    await prisma.$disconnect();
     process.exit(0);
   });
 };
