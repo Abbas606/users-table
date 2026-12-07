@@ -1,5 +1,5 @@
 # Use the same Node.js runtime for building and running the app.
-FROM node:22-alpine
+FROM node:22-alpine3.22
 
 # Keep the app and its workspace packages together in the container.
 WORKDIR /app
